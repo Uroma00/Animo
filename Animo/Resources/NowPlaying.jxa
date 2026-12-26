@@ -1,0 +1,106 @@
+// The "Now Playing" bridge.
+// Reads title, artist, state and cover from the system, whichever player is active (Music, Spotify, browsers…),
+// and writes one JSON line for every change. It's run by /usr/bin/osascript and needs no permissions.
+ObjC.import('Foundation');
+ObjC.import('unistd');
+
+$.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/MediaRemote.framework/').load;
+
+const cls = (name) => $.NSClassFromString(name);
+const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
+const emit = (value) => stdout.writeData($(JSON.stringify(value) + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+const missing = (value) => value === undefined || value === null || (typeof value.isNil === 'function' && value.isNil());
+
+ObjC.registerSubclass({ name: 'AnimoNowPlayingDelegate', superclass: 'NSObject', methods: {} });
+
+const request = cls('MRPlaybackQueueRequest').defaultPlaybackQueueRequest;
+request.setArtworkWidth(600);
+request.setArtworkHeight(600);
+
+const config = cls('MRNowPlayingControllerConfiguration').alloc.initWithDestination(cls('MRDestination').localDestination);
+config.setPlaybackQueueRequest(request);
+config.setRequestPlaybackQueue(true);
+config.setRequestPlaybackState(true);
+config.setRequestClientProperties(true);
+
+const delegate = $.AnimoNowPlayingDelegate.alloc.init;
+const controller = cls('MRNowPlayingController').alloc.initWithConfiguration(config);
+controller.setDelegate(delegate);
+controller.beginLoadingUpdates;
+
+const PREFIX = 'kMRMediaRemoteNowPlayingInfo';
+const text = (info, key) => { const v = info.objectForKey(PREFIX + key); return missing(v) ? '' : String(ObjC.unwrap(v.description)); };
+const number = (info, key) => { const v = info.objectForKey(PREFIX + key); return missing(v) ? 0 : Number(v.doubleValue); };
+
+function read() {
+  const response = controller.response;
+  if (missing(response)) return { empty: true };
+  const queue = response.playbackQueue;
+  if (missing(queue)) return { empty: true };
+  const item = queue.contentItemWithOffset(0);
+  if (missing(item)) return { empty: true };
+  const info = item.nowPlayingInfo;
+  if (missing(info)) return { empty: true };
+
+  const state = {
+    playing: Number(response.playbackState) === 1,
+    title: text(info, 'Title'),
+    artist: text(info, 'Artist'),
+    album: text(info, 'Album'),
+    duration: number(info, 'Duration'),
+    elapsed: number(info, 'ElapsedTime'),
+    rate: number(info, 'PlaybackRate'),
+    timestamp: 0,
+    bundle: '',
+    name: '',
+  };
+  const stamp = info.objectForKey(PREFIX + 'Timestamp');
+  if (!missing(stamp)) state.timestamp = Number(stamp.timeIntervalSince1970);
+
+  const path = response.playerPath;
+  if (!missing(path) && !missing(path.client)) {
+    const client = path.client;
+    const parent = client.parentApplicationBundleIdentifier;
+    state.bundle = missing(parent) ? ObjC.unwrap(client.bundleIdentifier) : ObjC.unwrap(parent);
+    state.name = missing(client.displayName) ? '' : ObjC.unwrap(client.displayName);
+  }
+
+  const artwork = item.artwork;
+  const data = missing(artwork) ? null : artwork.imageData;
+  return { state: state, art: missing(data) ? null : data };
+}
+
+let lastState = '';
+let lastArt = '';
+let lastUpdate = -1;
+let idleTurns = 0;
+while (Number($.getppid()) !== 1) {
+  $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.25));
+  try {
+    // A full read only when the system reports something new, or every two seconds at most.
+    const stamp = controller.lastUpdateDate;
+    const update = missing(stamp) ? 0 : Number(stamp.timeIntervalSinceReferenceDate);
+    idleTurns += 1;
+    if (update === lastUpdate && idleTurns < 8) continue;
+    lastUpdate = update;
+    idleTurns = 0;
+
+    const now = read();
+    if (now.empty) {
+      if (lastState !== 'empty') { emit({ empty: true }); lastState = 'empty'; lastArt = ''; }
+      continue;
+    }
+    const state = JSON.stringify(now.state);
+    const track = now.state.title + '|' + now.state.artist + '|' + now.state.album;
+    const art = now.art ? track + '|' + Number(now.art.length) : track + '|';
+    if (state !== lastState || art !== lastArt) {
+      const message = now.state;
+      if (art !== lastArt) message.artwork = now.art ? ObjC.unwrap(now.art.base64EncodedStringWithOptions(0)) : '';
+      emit(message);
+      lastState = state;
+      lastArt = art;
+    }
+  } catch (error) {
+    // A song that changes halfway through a read: the next turn will be consistent.
+  }
+}
